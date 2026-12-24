@@ -128,7 +128,19 @@ export class OutpostMcpAdapter extends BaseOutpostAdapter<OutpostMcpAdapterConfi
       let proxyContext = buildProxyContext(c);
       let outpostChain = buildOutpostChain(c);
 
-      if (classification.kind === 'passthrough') {
+      if (classification.kind === 'mcp_refused') {
+        response = c.json(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: classification.code,
+              message: `Metorial Outpost: ${classification.reason}.`
+            }
+          },
+          classification.status
+        );
+      } else if (classification.kind === 'passthrough') {
         let method = c.req.method;
         let body =
           method == 'GET' || method == 'HEAD'

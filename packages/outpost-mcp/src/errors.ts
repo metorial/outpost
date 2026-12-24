@@ -12,6 +12,7 @@ export type OutpostErrorReason =
   | 'contract_violation'
   | 'unreachable'
   | 'bad_status'
+  | 'unauthorized'
   | 'unparseable_response'
   | 'no_terminal_reply';
 
@@ -29,6 +30,7 @@ let REASON_TEXT: Record<OutpostErrorReason, string> = {
     'it violated the middleware contract (no reply was ever produced for a request)',
   unreachable: 'the outpost could not reach the upstream Metorial connection API',
   bad_status: 'the upstream Metorial connection API returned an unexpected status',
+  unauthorized: 'the upstream Metorial connection API rejected the credentials',
   unparseable_response: 'the upstream response could not be parsed as MCP protocol messages',
   no_terminal_reply: 'the upstream response stream ended without a reply for this request'
 };
