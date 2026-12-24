@@ -44,6 +44,19 @@ let relayableHeaders = (headers: Headers): [string, string][] =>
     return value == null ? [] : [[name, value] as [string, string]];
   });
 
+let buildAuthChallenge = async (
+  response: Response,
+  relayedHeaders: [string, string][]
+): Promise<Response> => {
+  let headers = new Headers(relayedHeaders);
+  for (let name of ['content-type', 'www-authenticate']) {
+    let value = response.headers.get(name);
+    if (value != null) headers.set(name, value);
+  }
+
+  return new Response(await response.text(), { status: response.status, headers });
+};
+
 class ExchangeFailure extends Error {
   constructor(
     readonly source: 'upstream' | 'protocol',
@@ -61,9 +74,11 @@ export let runStreamableHttpPostExchange = async (
   let intermediateFrames: string[] = [];
   let sawUpstream = false;
   let relayedHeaders: [string, string][] = [];
+  let authChallenge: Response | null = null;
 
   let send: McpForward = async (sendingMessage: JSONRPCMessage) => {
     sawUpstream = true;
+    authChallenge = null;
 
     try {
       let response: Response;
@@ -74,6 +89,21 @@ export let runStreamableHttpPostExchange = async (
       }
 
       relayedHeaders = relayableHeaders(response.headers);
+
+      if (response.status === 401) {
+        authChallenge = await buildAuthChallenge(response, relayedHeaders);
+
+        let id = messageId(sendingMessage);
+        if (id === undefined || !expectsReply(sendingMessage)) return null;
+
+        return buildOutpostErrorReply({
+          id,
+          source: 'upstream',
+          reason: 'unauthorized',
+          connectionId: ctx.connectionId,
+          direction: ctx.direction
+        }).message;
+      }
 
       if (response.status === 202) return null;
 
@@ -141,6 +171,10 @@ export let runStreamableHttpPostExchange = async (
   };
 
   let finalMessage = await runMcpMiddlewareChain({ middleware, message, ctx, send, options });
+
+  // Clients start or refresh their OAuth flow from the 401 status and WWW-Authenticate header,
+  // so a challenge goes back as it came instead of as a JSON-RPC reply.
+  if (authChallenge) return authChallenge;
 
   if (!sawUpstream || intermediateFrames.length === 0) {
     if (finalMessage == null)

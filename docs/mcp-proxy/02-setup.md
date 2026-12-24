@@ -77,6 +77,9 @@ continue, call it with a transformed message to modify traffic, return `null` to
 or return an error response to block a request. A middleware timeout fails closed after 30 seconds
 by default; configure `middlewareTimeoutMs` when needed.
 
+The connect endpoints accept one plain JSON-RPC 2.0 message per `POST`. JSON-RPC batches,
+compressed bodies, and malformed messages are refused, because middleware could not inspect them.
+
 ### Remove a sensitive tool argument
 
 ```ts

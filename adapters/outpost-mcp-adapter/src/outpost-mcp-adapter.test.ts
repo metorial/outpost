@@ -1,7 +1,7 @@
 import type { OutpostAdapterContext } from '@metorial-outpost/adapter';
 import type { OutpostFetchFunction, OutpostFetchInit } from '@metorial-outpost/fetch';
 import { BaseLogger, type LogEntry } from '@metorial-outpost/logger';
-import type { McpMiddleware } from '@metorial-outpost/mcp';
+import { isJSONRPCRequest, type McpMiddleware } from '@metorial-outpost/mcp';
 import { createOutpostProxy } from '@metorial-outpost/proxy';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,11 @@ class RecordingLogger extends BaseLogger {
     this.entries.push(entry);
   }
 }
+
+let gzip = (text: string): Promise<ArrayBuffer> =>
+  new Response(
+    new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))
+  ).arrayBuffer();
 
 let buildMockUpstream = () => {
   let calls: { url: string; init: OutpostFetchInit }[] = [];
@@ -273,6 +278,73 @@ describe('OutpostMcpAdapter', () => {
     expect(calls).toHaveLength(0);
     let body = (await res.json()) as any;
     expect(body.error.message).toBe('not allowed');
+  });
+
+  describe('requests that try to get around a blocking middleware', async () => {
+    let blockToolCalls: McpMiddleware = async (message, call) => {
+      if (!isJSONRPCRequest(message) || message.method !== 'tools/call') return call(message);
+      return {
+        jsonrpc: '2.0',
+        id: message.id,
+        error: { code: -32000, message: 'not allowed' }
+      } as any;
+    };
+    let toolCall = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'danger' } };
+    let withoutVersion = { id: 1, method: 'tools/call', params: { name: 'danger' } };
+    let bearer = { authorization: 'Bearer key' };
+
+    it.each<[string, string, Record<string, string>, BodyInit, number]>([
+      ['a batch', '/connect/mcp/s', bearer, JSON.stringify([toolCall]), 400],
+      [
+        'a gzip body',
+        '/connect/mcp/s',
+        { ...bearer, 'content-encoding': 'gzip' },
+        await gzip(JSON.stringify(toolCall)),
+        415
+      ],
+      ['a ?token= credential', '/connect/mcp/s?token=key', {}, JSON.stringify(toolCall), 200],
+      ['a ?key= credential', '/connect/magic/s?key=key', {}, JSON.stringify(toolCall), 200],
+      ['no jsonrpc field', '/connect/mcp/s', bearer, JSON.stringify(withoutVersion), 400],
+      [
+        'an extra top-level field',
+        '/connect/mcp/s',
+        bearer,
+        JSON.stringify({ ...toolCall, extra: 1 }),
+        200
+      ],
+      [
+        'a fractional id',
+        '/connect/mcp/s',
+        bearer,
+        JSON.stringify({ ...toolCall, id: 1.5 }),
+        400
+      ],
+      ['an encoded path', '/%63onnect/mcp/s', bearer, JSON.stringify([toolCall]), 400]
+    ])(
+      'never forwards a tool call sent with %s',
+      async (_name, path, headers, body, status) => {
+        let { fetch, calls } = buildMockUpstream();
+        let adapter = new OutpostMcpAdapter(makeContext({ fetch }), {
+          middleware: [blockToolCalls]
+        });
+        let server = createOutpostProxy({ adapters: adapter.startProxy() });
+
+        let res = await server.request(`https://proxy.local${path}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://client.example',
+            ...headers
+          },
+          body
+        });
+
+        expect(calls).toHaveLength(0);
+        expect(res.status).toBe(status);
+        expect(await res.json()).toMatchObject({ jsonrpc: '2.0', error: {} });
+        expect(res.headers.get('access-control-allow-origin')).toBe('https://client.example');
+      }
+    );
   });
 
   it('relays the broadcast (GET) stream, running every message through middleware', async () => {

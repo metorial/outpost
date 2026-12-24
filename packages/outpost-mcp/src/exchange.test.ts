@@ -218,6 +218,33 @@ describe('runStreamableHttpPostExchange', () => {
     expect(body.error.message).toBe('unauthorized');
   });
 
+  it('returns an upstream 401 with its status and challenge, so clients can authenticate', async () => {
+    let seen: unknown[] = [];
+    let observe: McpMiddleware = async (message, call) => {
+      let reply = await call(message);
+      seen.push(reply);
+      return reply;
+    };
+    let upstreamPost: UpstreamPost = vi.fn(async () =>
+      Response.json(
+        { error: 'invalid_token' },
+        { status: 401, headers: { 'www-authenticate': 'Bearer realm="OAuth"' } }
+      )
+    );
+
+    let res = await runStreamableHttpPostExchange({
+      message: request('1'),
+      middleware: [observe],
+      ctx: buildCtx(),
+      upstreamPost
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toBe('Bearer realm="OAuth"');
+    expect(await res.json()).toEqual({ error: 'invalid_token' });
+    expect(seen).toMatchObject([{ id: '1', error: { data: { reason: 'unauthorized' } } }]);
+  });
+
   it('fails closed with a protocol error when the upstream body is unparseable', async () => {
     let upstreamPost: UpstreamPost = vi.fn(
       async () =>
