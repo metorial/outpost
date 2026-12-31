@@ -67,17 +67,140 @@ class ExchangeFailure extends Error {
   }
 }
 
+let exchangeErrorReply = (
+  error: unknown,
+  sendingMessage: JSONRPCMessage,
+  ctx: McpMiddlewareContext
+) => {
+  let failure =
+    error instanceof ExchangeFailure
+      ? error
+      : new ExchangeFailure('protocol', 'exception', error);
+
+  ctx.logger.error('outpost mcp: exchange with upstream failed', {
+    connectionId: ctx.connectionId,
+    direction: ctx.direction,
+    messageId: messageId(sendingMessage),
+    source: failure.source,
+    reason: failure.reason,
+    error: serializeErrorForLog(failure.cause ?? failure)
+  });
+
+  if (!expectsReply(sendingMessage)) return null;
+
+  let id = messageId(sendingMessage);
+  if (id === undefined) return null;
+
+  let { message: errorReply } = buildOutpostErrorReply({
+    id,
+    source: failure.source,
+    reason: failure.reason,
+    connectionId: ctx.connectionId,
+    direction: ctx.direction,
+    cause: failure.cause
+  });
+
+  return errorReply;
+};
+
+let readPostFrames = async function* (
+  body: ReadableStream<Uint8Array>,
+  expectedId: ReturnType<typeof messageId>
+): AsyncGenerator<string, JSONRPCMessage | null> {
+  for await (let frame of parseSseStream(body)) {
+    let parsed = parseJsonMessage(frame.data);
+    if (parsed && expectedId !== undefined && messageId(parsed) === expectedId) return parsed;
+    yield frame.raw;
+  }
+
+  if (expectedId === undefined) return null;
+  throw new ExchangeFailure('protocol', 'no_terminal_reply');
+};
+
+let streamDirectPost = async (
+  body: ReadableStream<Uint8Array>,
+  message: JSONRPCMessage,
+  ctx: McpMiddlewareContext,
+  headers: [string, string][]
+): Promise<Response | JSONRPCMessage | null> => {
+  let reader = body.getReader();
+  let source = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let chunk = await reader.read();
+        if (chunk.done) controller.close();
+        else controller.enqueue(chunk.value);
+      }
+    },
+    { highWaterMark: 0 }
+  );
+
+  let frames = readPostFrames(source, messageId(message));
+  let cancelled = false;
+  let closing: Promise<void> | undefined;
+  let stop = (reason?: unknown) => {
+    if (!closing) {
+      closing = reader.cancel(reason);
+      reader.releaseLock();
+    }
+    return closing;
+  };
+
+  let next = async (): Promise<string | JSONRPCMessage | null> => {
+    try {
+      let frame = await frames.next();
+      if (frame.done) void stop().catch(() => {});
+      return frame.value;
+    } catch (error) {
+      void stop().catch(() => {});
+      return cancelled ? null : exchangeErrorReply(error, message, ctx);
+    }
+  };
+
+  let first = await next();
+  if (typeof first !== 'string') return first;
+
+  let encoder = new TextEncoder();
+  let stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        controller.enqueue(encoder.encode(first));
+      },
+      async pull(controller) {
+        let frame = await next();
+        if (cancelled) return;
+        if (typeof frame === 'string') {
+          controller.enqueue(encoder.encode(frame));
+          return;
+        }
+
+        if (frame) controller.enqueue(encoder.encode(formatSseFrame(frame)));
+        controller.close();
+      },
+      async cancel(reason) {
+        cancelled = true;
+        await Promise.all([stop(reason), frames.return(null)]);
+      }
+    },
+    { highWaterMark: 0 }
+  );
+
+  return new Response(stream, {
+    headers: [['content-type', SSE_CONTENT_TYPE], ...headers]
+  });
+};
+
 export let runStreamableHttpPostExchange = async (
   input: RunStreamableHttpPostExchangeInput
 ): Promise<Response> => {
   let { message, middleware, ctx, upstreamPost, options } = input;
   let intermediateFrames: string[] = [];
-  let sawUpstream = false;
+  let direct = middleware.length === 0;
+  let directResponse: Response | null = null;
   let relayedHeaders: [string, string][] = [];
   let authChallenge: Response | null = null;
 
   let send: McpForward = async (sendingMessage: JSONRPCMessage) => {
-    sawUpstream = true;
     authChallenge = null;
 
     try {
@@ -117,66 +240,41 @@ export let runStreamableHttpPostExchange = async (
       }
 
       if (isEventStream(contentType) && response.body) {
-        let expectedId = messageId(sendingMessage);
-        let terminal: JSONRPCMessage | null = null;
-
-        for await (let frame of parseSseStream(response.body)) {
-          let parsed = parseJsonMessage(frame.data);
-          if (parsed && expectedId !== undefined && messageId(parsed) === expectedId) {
-            terminal = parsed;
-            break;
-          }
-          intermediateFrames.push(frame.raw);
+        if (direct) {
+          let reply = await streamDirectPost(
+            response.body,
+            sendingMessage,
+            ctx,
+            relayedHeaders
+          );
+          if (!(reply instanceof Response)) return reply;
+          directResponse = reply;
+          return null;
         }
 
-        if (expectedId === undefined) return null;
-        if (!terminal) throw new ExchangeFailure('protocol', 'no_terminal_reply');
-        return terminal;
+        let frames = readPostFrames(response.body, messageId(sendingMessage));
+        while (true) {
+          let frame = await frames.next();
+          if (frame.done) return frame.value;
+          intermediateFrames.push(frame.value);
+        }
       }
 
       if (!response.ok) throw new ExchangeFailure('upstream', 'bad_status');
 
       throw new ExchangeFailure('protocol', 'unparseable_response');
     } catch (error) {
-      let failure =
-        error instanceof ExchangeFailure
-          ? error
-          : new ExchangeFailure('protocol', 'exception', error);
-
-      ctx.logger.error('outpost mcp: exchange with upstream failed', {
-        connectionId: ctx.connectionId,
-        direction: ctx.direction,
-        messageId: messageId(sendingMessage),
-        source: failure.source,
-        reason: failure.reason,
-        error: serializeErrorForLog(failure.cause ?? failure)
-      });
-
-      if (!expectsReply(sendingMessage)) return null;
-
-      let id = messageId(sendingMessage);
-      if (id === undefined) return null;
-
-      let { message: errorReply } = buildOutpostErrorReply({
-        id,
-        source: failure.source,
-        reason: failure.reason,
-        connectionId: ctx.connectionId,
-        direction: ctx.direction,
-        cause: failure.cause
-      });
-
-      return errorReply;
+      return exchangeErrorReply(error, sendingMessage, ctx);
     }
   };
 
   let finalMessage = await runMcpMiddlewareChain({ middleware, message, ctx, send, options });
 
-  // Clients start or refresh their OAuth flow from the 401 status and WWW-Authenticate header,
-  // so a challenge goes back as it came instead of as a JSON-RPC reply.
   if (authChallenge) return authChallenge;
 
-  if (!sawUpstream || intermediateFrames.length === 0) {
+  if (directResponse) return directResponse;
+
+  if (intermediateFrames.length === 0) {
     if (finalMessage == null)
       return new Response(null, { status: 202, headers: relayedHeaders });
     return new Response(JSON.stringify(finalMessage), {
