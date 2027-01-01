@@ -1,20 +1,17 @@
-name: 'Publish'
-
+name: Validate npm trusted publishing
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
+    tags: ['npm-oidc-test-20270101']
 
 jobs:
   publish:
-    name: 'Publish'
     runs-on: ubuntu-latest
     environment: npm
     permissions:
       contents: read
       id-token: write
-
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,32 +37,54 @@ jobs:
       - name: Resolve workspace dependency versions
         run: bun run sync-versions
 
-      - name: Publish
+      - name: Check manifests and publish only oidc-test prereleases
         shell: bash
         run: |
-          for package_dir in packages/* adapters/* apps/*; do
-            [ -f "$package_dir/package.json" ] || continue
-
-            package_name=$(node -p "require('./$package_dir/package.json').name")
-            package_version=$(node -p "require('./$package_dir/package.json').version")
-            is_private=$(node -p "require('./$package_dir/package.json').private === true")
-
-            if [ "$is_private" = "true" ]; then
-              echo "Skipping private package $package_name"
+          node <<'NODE'
+          let fs = require('node:fs');
+          let packages = [
+            ["adapters/outpost-mcp-adapter", "@metorial-outpost/mcp-adapter", "0.1.1", "0.1.2-oidc-test.0"],
+            ["adapters/outpost-parent-adapter", "@metorial-outpost/parent-adapter", "0.1.1", "0.1.2-oidc-test.0"],
+            ["apps/mcp-proxy", "@metorial/mcp-proxy", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-adapter", "@metorial-outpost/adapter", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-auth", "@metorial-outpost/auth", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-cache-local", "@metorial-outpost/cache-local", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-cache-redis", "@metorial-outpost/cache-redis", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-cache", "@metorial-outpost/cache", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-cors", "@metorial-outpost/cors", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-credential-envelope", "@metorial-outpost/credential-envelope", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-crypto", "@metorial-outpost/crypto", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-fetch", "@metorial-outpost/fetch", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-instance", "@metorial-outpost/instance", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-logger-console", "@metorial-outpost/logger-console", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-logger-http", "@metorial-outpost/logger-http", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-logger-otel", "@metorial-outpost/logger-otel", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-logger", "@metorial-outpost/logger", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-mcp", "@metorial-outpost/mcp", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-proxy", "@metorial-outpost/proxy", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-server", "@metorial-outpost/server", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-signature", "@metorial-outpost/signature", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-status-page", "@metorial-outpost/status-page", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-tokens", "@metorial-outpost/tokens", "0.1.1", "0.1.2-oidc-test.0"],
+            ["packages/outpost-trust-proxy", "@metorial-outpost/trust-proxy", "0.1.1", "0.1.2-oidc-test.0"],
+          ];
+          for (let [dir, name, latest, version] of packages) {
+            let file = dir + '/package.json';
+            let pkg = JSON.parse(fs.readFileSync(file));
+            if (pkg.private || pkg.name !== name || pkg.publishConfig?.tag ||
+                pkg.publishConfig?.registry || !version.endsWith('-oidc-test.0') ||
+                ![latest, version].includes(pkg.version)) throw Error(name);
+            pkg.version = version;
+            if (JSON.stringify(pkg).includes('workspace:')) throw Error(name);
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          }
+          fs.writeFileSync('publish-list.tsv', packages.map(row => row.join('\t') + '\n').join(''));
+          NODE
+          while IFS=$'\t' read -r dir name latest version; do
+            test "$(npm view "$name" dist-tags.latest)" = "$latest"
+            if [[ "$(npm view "$name" dist-tags.oidc-test)" == "$version" ]]; then
               continue
             fi
-
-            if registry_output=$(npm view "$package_name@$package_version" version 2>&1); then
-              echo "$package_name@$package_version is already published"
-              continue
-            fi
-
-            if [[ "$registry_output" != *"E404"* ]]; then
-              echo "Could not determine whether $package_name@$package_version is published:" >&2
-              echo "$registry_output" >&2
-              exit 1
-            fi
-
-            echo "Publishing $package_name@$package_version"
-            npm publish --workspace="$package_dir" --access public
-          done
+            (cd "$dir" && npm publish --access public --tag oidc-test --provenance)
+            test "$(npm view "$name" dist-tags.latest)" = "$latest"
+          done < publish-list.tsv
