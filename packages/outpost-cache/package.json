@@ -1,5 +1,10 @@
 {
   "name": "@metorial-outpost/cache",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metorial/outpost.git",
+    "directory": "packages/outpost-cache"
+  },
   "version": "0.1.1",
   "publishConfig": {
     "access": "public"

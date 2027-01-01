@@ -1,5 +1,10 @@
 {
   "name": "@metorial-outpost/parent-adapter",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metorial/outpost.git",
+    "directory": "adapters/outpost-parent-adapter"
+  },
   "version": "0.1.1",
   "publishConfig": {
     "access": "public"

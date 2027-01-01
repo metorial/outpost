@@ -1,5 +1,10 @@
 {
   "name": "@metorial-outpost/signature",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metorial/outpost.git",
+    "directory": "packages/outpost-signature"
+  },
   "version": "0.1.1",
   "publishConfig": {
     "access": "public"

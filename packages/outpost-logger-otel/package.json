@@ -1,5 +1,10 @@
 {
   "name": "@metorial-outpost/logger-otel",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/metorial/outpost.git",
+    "directory": "packages/outpost-logger-otel"
+  },
   "version": "0.1.1",
   "publishConfig": {
     "access": "public"
